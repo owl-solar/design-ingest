@@ -40,7 +40,11 @@ data:
                    covers. A warning points to extract(vision=True). Pages with no
                    text at all are in empty_pages.
 
-Tables: line breaks inside a cell are joined with a space ("4950 -\n4951" ->
+Tables: pdfplumber's "lines" strategy plus three rules from design_ingest.pdf_tables
+(last row without a closing rule, "label | value" lists with horizontal cell rules
+only - column names there only from a bold first row; merged headings of cross tables),
+and the value of a merged body cell is repeated in every row and column it covers
+("" = empty cell, None = no cell of its own and nothing to repeat). Line breaks inside a cell are joined with a space ("4950 -\n4951" ->
 "4950 - 4951"). A table at the top of a page that continues the last table of the
 previous page (same width) takes its header: either it has none, or its first data
 row was mistaken for a header and its running number continues the numbering
@@ -57,6 +61,7 @@ import re
 from contextlib import contextmanager
 from pathlib import Path
 
+from .. import pdf_tables
 from ..core import register
 from ..schema import Chunk, ParseError, Table
 
@@ -112,22 +117,32 @@ def _fold_sections(rows: list[list]) -> list[list]:
         if isinstance(r[0], str) and r[0] and not rest:
             section = r[0]
             continue
-        if section and isinstance(r[0], str) and r[0]:
-            r = [f"{section} > {r[0]}"] + list(r[1:])
+        if section:
+            merged = dict(getattr(r, "merged", {}))
+            if merged.get(0):
+                merged[0] = f"{section} > {merged[0]}"
+            key = f"{section} > {r[0]}" if isinstance(r[0], str) and r[0] else r[0]
+            r = pdf_tables.Row([key] + list(r[1:]), merged)
         out.append(r)
     return out if len(out) >= 2 else rows
 
 
 def _explode_multiline(rows: list[list]) -> list[list]:
-    """A row whose filled cells all hold the same number (>= 2) of stacked lines is n rows."""
+    """A row whose filled cells (2 or more) all hold the same number (>= 2) of stacked lines is n rows.
+
+    A single filled cell is wrapped text (the tail of a row split across pages), not stacked rows.
+    """
     out = []
     for r in rows:
         filled = [c for c in r if isinstance(c, str) and c.strip()]
         counts = {len(c.split("\n")) for c in filled}
-        if len(r) > 1 and len(filled) == len([c for c in r if c not in (None, "")]) and len(counts) == 1 and counts != {1}:
+        if len(filled) > 1 and len(filled) == len([c for c in r if c not in (None, "")]) and len(counts) == 1 and counts != {1}:
             n = counts.pop()
             parts = [c.split("\n") if isinstance(c, str) and c.strip() else [c] * n for c in r]
-            out.extend([[p[k].strip() if isinstance(p[k], str) else p[k] for p in parts] for k in range(n)])
+            out.extend(
+                pdf_tables.Row([p[k].strip() if isinstance(p[k], str) else p[k] for p in parts], getattr(r, "merged", {}))
+                for k in range(n)
+            )
         else:
             out.append(r)
     return out
@@ -164,15 +179,22 @@ def _row_number(row: list) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def _table_from_rows(rows: list[list], page: int) -> Table | None:
-    rows = [[(c.strip() if isinstance(c, str) else c) for c in r] for r in rows if r]
+def _table_from_rows(rows: list[list], page: int, bold_header: bool | None = None) -> Table | None:
+    rows = [pdf_tables.Row([(c.strip() if isinstance(c, str) else c) for c in r], getattr(r, "merged", {}))
+            for r in rows if r]
     rows = [r for r in rows if any(c not in (None, "") for c in r)]
     if len(rows) < 2:
         return None
+    if bold_header is not None:  # cell-rule table: stacked lines in a row are not several rows
+        flat = [[_flat(c) for c in r] for r in rows]
+        if bold_header and all(isinstance(c, str) and c for c in flat[0]):
+            return Table(page=page, columns=flat[0], rows=_fold_sections(flat[1:]))
+        return Table(page=page, rows=_fold_sections(flat))
     header, body = rows[0], _fold_sections(_explode_multiline(rows[1:]))
     # line breaks left inside a cell are text wrapping ("4950 -\n4951", "Arm\nsoftware\nver")
     header = [_flat(c) for c in header]
-    body = [[_flat(c) for c in r] for r in body]
+    # values of merged cells go in last, into positions that are still empty of a cell
+    body = [[_flat(getattr(r, "merged", {}).get(j)) if c is None else _flat(c) for j, c in enumerate(r)] for r in body]
     # header: every cell is text; the top-left corner cell of a cross table may be empty
     has_header = all(isinstance(c, str) and c for c in header[1:]) and isinstance(header[0], str) \
         and (bool(header[0]) or len(header) > 2)
@@ -420,7 +442,7 @@ def _pvsyst_summary(pages: list[str], tables: list[Table]) -> dict:
 
 
 # ---------------------------------------------------------------------------
-@register([".pdf"], name="pdf", version="9")
+@register([".pdf"], name="pdf", version="11")
 def parse(
     path: Path,
     tables: bool = True,
@@ -464,16 +486,16 @@ def parse(
                 rot_lines = _rotated_lines(all_chars)
                 rotated += sum(1 for c in all_chars if not _horizontal(c))
                 horiz = page.filter(_horizontal)
-                found: list[tuple[Table, tuple]] = []
+                found: list[tuple[Table, tuple, bool]] = []  # table, bbox, from a full grid
                 if tables and (drawing_tables or not is_drawing):
                     try:
-                        for ft in horiz.find_tables():
-                            t = _table_from_rows(ft.extract(), i)
+                        for rows, bbox, bold_header in pdf_tables.find(horiz):
+                            t = _table_from_rows(rows, i, bold_header)
                             if t is not None:
-                                found.append((t, ft.bbox))
+                                found.append((t, bbox, bold_header is None))
                     except Exception as e:  # pdfplumber can choke on odd vector graphics
                         meta.setdefault("_table_errors", []).append(f"table extraction failed on p.{i}: {type(e).__name__}")
-                boxes = [b for _, b in found]
+                boxes = [b for _, b, _ in found]
                 body = horiz.filter(lambda o: o.get("object_type") != "char" or not _inside(o, boxes)) if boxes else horiz
                 text = _clean(_extract_text(body))
                 if is_drawing:
@@ -493,13 +515,14 @@ def parse(
                 empty.append(i)
             if rot_lines:
                 chunks.append(Chunk(text="\n".join(rot_lines), kind="text", page=i, meta={"rotated": True}))
-            for n, (t, _) in enumerate(found):
-                t = _inherit_header(t, out_tables[-1] if out_tables else None, n == 0)
+            for n, (t, _, grid) in enumerate(found):
+                if grid:
+                    t = _inherit_header(t, out_tables[-1] if out_tables else None, n == 0)
                 out_tables.append(t)
                 chunks.append(Chunk(text=t.to_markdown(max_rows=None), kind="table", page=i))
             if not is_drawing and i not in empty:
                 n_chars = len(text) + sum(len(s) for s in rot_lines) + sum(
-                    len(str(c)) for t, _ in found for r in t.rows for c in r if c)
+                    len(str(c)) for t, _, _ in found for r in t.rows for c in r if c)
                 if n_chars < 400 and _image_cover(page) >= 0.5:  # a scan: big image, thin text layer
                     low_text.append(i)
             page.flush_cache()  # keep memory flat on long tender documents
