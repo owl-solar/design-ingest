@@ -285,3 +285,36 @@ def test_the_table_of_a_light_part_gives_no_container_values(tmp_path):
 def test_a_light_weight_without_a_table_caption_is_kept(tmp_path):
     assert ("ingress_protection", "IP 66") in _values_of(
         tmp_path, "Weight 85 kg\nDegree of protection IP 66\n")
+
+
+def test_a_tolerance_is_not_the_value(tmp_path):
+    for written in ("43000±50 kg", "43000 kg ± 50 kg", "43000 kg ±5%"):
+        found = _values_of(tmp_path, f"table 2-1 Invented system\nWeight {written}\n"
+                                     "Degree of protection IP 55\n")
+        assert found == {("container_weight", "43000"), ("ingress_protection", "IP 55")}, written
+
+
+def test_the_quote_keeps_the_tolerance(tmp_path):
+    (tmp_path / "manual.txt").write_text("Weight 43000±50 kg\n", encoding="utf-8")
+    assert [v["quote"] for v in find_values(tmp_path / "manual.txt")] == ["Weight 43000±50 kg"]
+
+
+def test_a_temperature_with_a_tolerance_is_not_an_ambient_limit(tmp_path):
+    assert _values_of(tmp_path, "Ambient temperature 25±5 °C\n") == set()
+
+
+def test_wiring_is_not_a_power_demand(tmp_path):
+    text = "Auxiliary power demand: AC 400 V, 3P5W\n"
+    assert ("aux_power_demand", "5") not in _values_of(tmp_path, text)
+
+
+def test_a_value_marked_as_of_a_part_is_left_out(tmp_path):
+    text = ("Ingress protection (Pack) IP67\n"
+            "Operating temperature 5 °C to 45 °C (Battery compartment Interior)\n")
+    assert _values_of(tmp_path, text) == set()
+    assert _values_of(tmp_path, "Ingress protection IP55\n") == {("ingress_protection", "IP55")}
+
+
+def test_two_ratings_on_a_line_are_left_to_the_engineer(tmp_path):
+    found = _values_of(tmp_path, "Ingress protection IP55 / IP67 (pack)\n")
+    assert found == {("ingress_protection", "IP55"), ("ingress_protection", "IP67")}

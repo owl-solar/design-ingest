@@ -136,6 +136,18 @@ _ITEM = re.compile(r"\b(sling|rope|cable|wire|cord|hose|pipe)\b", re.IGNORECASE)
 _THRESHOLD = re.compile(r"\b(greater than|more than|higher than|exceed\w*|above)\b", re.IGNORECASE)
 # "air duct", "air inlet": a thing that carries air, not a way of cooling
 _AIR_PART = r"(?!\s+(?:duct|inlet|outlet|hole|vent|filter)s?\b)"
+# "43000 kg ± 50 kg", "461±5kg": a tolerance after a number is not a value of its own.
+# "±750 V" has no number before it and stays.
+_TOLERANCE = re.compile(
+    r"(?<=\d)(?P<own>\s?(?:kWh|MWh|dBA|kg|kW|kV|mm|cm|°C|℃|V|m|t|%))?\s*(?:±|\+/-)\s*\d+(?:[.,]\d+)?"
+    r"(?(own)(?:\s?(?:kWh|MWh|dBA|kg|kW|kV|mm|cm|°C|℃|V|m|t|%)(?![^\W_]))?)")
+# "3P5W", "3Ph 4W": phases and wires of a supply, not watts
+_WIRING = re.compile(r"\b[13]\s?(?:Ph|P|Φ)\s?[2-5]\s?W\b")
+# "(Pack)", "(Battery compartment Interior)": the value is of that part
+_PART_NOTE = re.compile(
+    r"[(（]\s*(?:battery\s+)?(?:cell|module|pack|rack|compartment)s?(?:\s+interior)?\s*[)）]",
+    re.IGNORECASE)
+_AMBIENT = {"ambient_temp_min", "ambient_temp_max"}
 # A captioned table of a manual that gives a weight below this belongs to a part, and so do
 # its other values of the whole container
 _LIGHTEST_CONTAINER_KG = 500
@@ -389,7 +401,24 @@ def _word_hits(rule: Rule, text: str, line: str) -> list[Hit]:
     return [Hit(rule.key, raw, None, (), line)] if raw else []
 
 
+def _of_a_part(key: str, line: str) -> bool:
+    if not _PART_NOTE.search(line):
+        return False
+    if key == "ingress_protection":  # "IP55 / IP67 (pack)": left to the engineer
+        return len(re.findall(r"\bIP\s?\d{2}", line)) < 2
+    return key in _WHOLE_UNIT_ONLY | _AMBIENT | {"noise_level"}
+
+
 def _line_hits(rules: Rules, line: str) -> list[Hit]:
+    """Findings of one line; the quote is the line as written."""
+    plain = _WIRING.sub("", _TOLERANCE.sub(lambda m: m["own"] or "", line))
+    # "25±5 °C" is a range around a point, neither end of the ambient range
+    skip = _AMBIENT if _TOLERANCE.search(line) else set()
+    return [replace(hit, quote=line) for hit in _plain_hits(rules, plain)
+            if hit.param_key not in skip and not _of_a_part(hit.param_key, plain)]
+
+
+def _plain_hits(rules: Rules, line: str) -> list[Hit]:
     places = _keyword_places(rules, line)
     hits: list[Hit] = []
     for index, (start, end, keys) in enumerate(places):
