@@ -253,3 +253,35 @@ def test_tables_add_to_the_text_without_repeating_it():
         ("container_ac_voltage", "690", "Nominal AC voltage 690 V", "text"),
         ("container_weight", "42 000", "Weight 42 000 kg", "table"),
     ]
+
+
+def _values_of(tmp_path, text):
+    (tmp_path / "manual.txt").write_text(text, encoding="utf-8")
+    return {(v["key"], v["raw"]) for v in find_values(tmp_path / "manual.txt")}
+
+
+def test_a_warning_threshold_is_not_a_noise_level(tmp_path):
+    assert _values_of(tmp_path, "If the noise level is greater than 70 dBA, wear earplugs.\n") == set()
+    assert _values_of(tmp_path, "Noise level < 75 dBA\n") == {("noise_level", "75")}
+
+
+def test_an_air_duct_is_not_a_cooling_type(tmp_path):
+    text = "Check the air duct of the cooling system.\nThe cooling air inlet hole of the pump.\n"
+    assert _values_of(tmp_path, text) == set()
+    assert _values_of(tmp_path, "Cooling system: forced air\n") == {("cooling_type", "air")}
+
+
+def test_the_length_of_a_rope_is_not_a_dimension(tmp_path):
+    assert _values_of(tmp_path, "Sling Wire rope, length >8 m, diameter 47 mm\n") == set()
+
+
+def test_the_table_of_a_light_part_gives_no_container_values(tmp_path):
+    part = "table 2-5 AB200 parameters\nWeight 85 kg\nDegree of protection IP 66\n"
+    system = "2.4 System\nWeight 42500 kg\nDegree of protection IP 55\n"
+    assert _values_of(tmp_path, part + system) == {("container_weight", "42500"),
+                                                   ("ingress_protection", "IP 55")}
+
+
+def test_a_light_weight_without_a_table_caption_is_kept(tmp_path):
+    assert ("ingress_protection", "IP 66") in _values_of(
+        tmp_path, "Weight 85 kg\nDegree of protection IP 66\n")
