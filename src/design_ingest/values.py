@@ -120,15 +120,6 @@ def two_readings(raw: str) -> set[float]:
     return {float(f"{whole}.{rest}"), float(whole + rest)}
 
 
-@dataclass(frozen=True)
-class Hit:
-    param_key: str
-    raw: str
-    unit: str | None
-    condition: tuple[tuple[str, str], ...]
-    quote: str
-
-
 _SIGN = "+\\-" + chr(0x2212) + chr(0x2013)
 # 1 500 | 1,500.5 | 2.5 | -30
 _NUM = rf"(?:(?<![\w.,])[{_SIGN}])?(?<![\d.,])(?:\d{{1,3}}(?: \d{{3}})+|\d+(?:[.,]\d+)*)"
@@ -143,6 +134,8 @@ _NOT_FROM_A_RANGE = {"container_ac_voltage", "aux_supply_voltage"}
 # what stands between the two ends of a range: "1164~1497", "-20 to 50"
 _BETWEEN = r"\s*(?:~|…|\.\.\.?|to\b|[-–])\s*"
 # a line that is itself a value: "≤75 dB", "IP55-...", "-30 to 50"
+# a line of a table of contents: "5.7 Ethernet connection ........ 65"
+_CONTENTS_LINE = re.compile(r"(?:\.\s?){5,}\s*\d+$")
 _STARTS_WITH_VALUE = re.compile(rf"(?:[≤≥<>~]\s*)?[{_SIGN}]?\d|IP\s?\d|NEMA\s?\d")
 
 
@@ -450,6 +443,7 @@ def _neighbour_hits(rules: Rules, lines: list[str], number: int) -> list[Hit]:
 
 def page_hits(rules: Rules, page: str) -> list[Hit]:
     lines = [line.strip() for line in page.splitlines() if line.strip()]
+    lines = [line for line in lines if not _CONTENTS_LINE.search(line)]
     hits: list[Hit] = []
     for number, line in enumerate(lines):
         found = _line_hits(rules, line)

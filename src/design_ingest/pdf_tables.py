@@ -10,6 +10,12 @@ positioned (text alignment would also pick up paragraphs and page footers):
   but the horizontal rules are drawn cell by cell, so their ends give the columns.
   Used only on a page where the default finds no table. The first row gives the
   column names only when it is set in bold and the row below is not.
+* rows of different widths - cell rules only, and some rows have more cells than
+  others (a value for each model, then one value for both). The default finds at
+  most a heading there, so the rows are read one by one: the cells of a row are
+  those whose ends are drawn both above and below it. A row of one full-width
+  cell, or with text over a cell end, is a caption or note and ends the table.
+  Used only on a page where the default finds no table of two or more rows.
 * merged header of a cross table - empty corner cell and a heading spanning
   several columns: the heading is repeated over the columns it covers.
 * merged body cells - the value is to be repeated in every position the cell
@@ -39,19 +45,25 @@ class Row(list):
         self.merged = merged or {}
 
 
-def find(page) -> list[tuple[list[list], tuple, bool | None]]:
+def find(page, text: dict | None = None) -> list[tuple[list[list], tuple, bool | None]]:
     """Tables of a page as ``(rows, bbox, bold_header)``.
 
     ``bold_header`` is None for a table of the default strategy; for a cell-rule
-    table it says whether the first row is a bold header.
+    table it says whether the first row is a bold header. ``text`` is passed on to
+    the reading of the cells (pdfplumber text settings).
     """
+    text = text or {}
     tables = page.find_tables()
+    if not any(len(t.rows) >= 2 for t in tables):
+        spanning = _spanning_tables(page, text)
+        if spanning:
+            return spanning
     if not tables:
-        return [(t.extract(), t.bbox, _bold_header(page, t)) for t in _cell_rule_tables(page)]
+        return [(t.extract(**text), t.bbox, _bold_header(page, t)) for t in _cell_rule_tables(page)]
     closing = [line for t in tables if (line := _closing_line(page, t)) is not None]
     if closing:
         tables = page.find_tables({"explicit_horizontal_lines": closing})
-    return [(_spread_header(t, _mark_merged(t, t.extract())), t.bbox, None) for t in tables]
+    return [(_spread_header(t, _mark_merged(t, t.extract(**text))), t.bbox, None) for t in tables]
 
 
 def _h_line(x0: float, x1: float, y: float) -> dict:
@@ -130,6 +142,80 @@ def _cell_rule_tables(page) -> list:
             "explicit_vertical_lines": [_v_line(x, ys[0], ys[-1]) for x in xs],
             "explicit_horizontal_lines": [_h_line(xs[0], xs[-1], y) for y in ys],
         }))
+    return found
+
+
+def _distinct(xs: list[float]) -> list[float]:
+    out: list[float] = []
+    for x in sorted(xs):
+        if not out or x - out[-1] > _TOL:
+            out.append(x)
+    return out
+
+
+def _has(xs: list[float], x: float) -> bool:
+    return any(abs(x - other) <= _TOL for other in xs)
+
+
+def _crossed(chars: list[dict], cuts: list[float], top: float, bottom: float) -> bool:
+    """A letter lies across a cell end: running text, not the content of cells."""
+    inside = [c for c in chars if c["text"].strip() and top < (c["top"] + c["bottom"]) / 2 < bottom]
+    return any(c["x0"] < x - 1 and c["x1"] > x + 1 for c in inside for x in cuts)
+
+
+def _used_columns(rows: list[list]) -> list[list]:
+    """Without the columns in which no row has a cell."""
+    keep = [i for i in range(len(rows[0])) if any(row[i] is not None for row in rows)]
+    return [[row[i] for i in keep] for row in rows]
+
+
+def _spanning_tables(page, text: dict) -> list[tuple[list[list], tuple, bool]]:
+    """Tables of cell rules in which the number of cells changes from row to row.
+
+    A cell without a column of its own is None, as in the other tables. Empty list when
+    no block of rules has rows of different widths: those are left to the other ways.
+    """
+    rules: list[list] = []  # [y, segment ends]; a double rule is one rule
+    for y, xs in sorted(_segmented_rules(page.horizontal_edges)):
+        if rules and y - rules[-1][0] <= _TOL:
+            rules[-1][1] = _distinct(rules[-1][1] + xs)
+        else:
+            rules.append([y, _distinct(xs)])
+    blocks: list[list[list]] = []  # rules with the same outer ends, one below the other
+    for rule in rules:
+        for block in blocks:
+            y, xs = block[-1]
+            if (abs(xs[0] - rule[1][0]) <= _TOL and abs(xs[-1] - rule[1][-1]) <= _TOL
+                    and rule[0] - y <= _MAX_ROW):
+                block.append(rule)
+                break
+        else:
+            blocks.append([rule])
+    found = []
+    for block in blocks:
+        if len(block) < _MIN_RULES or len({len(xs) for _, xs in block}) < 2:
+            continue
+        columns = _distinct([x for _, xs in block for x in xs])
+        runs: list[list] = [[]]  # (top, bottom, row), split at captions and notes
+        for (top, above), (bottom, below) in zip(block, block[1:]):
+            if bottom - top < _MIN_ROW:
+                continue
+            cuts = [x for x in above if _has(below, x)]
+            # one cell over the whole width, or text over a cell end: not a row of this table
+            if len(cuts) < 3 or _crossed(page.chars, cuts, top, bottom):
+                runs.append([])
+                continue
+            row: list = [None] * (len(columns) - 1)
+            for left, right in zip(cuts, cuts[1:]):
+                area = (max(left, 0), max(top, 0), min(right, page.width), min(bottom, page.height))
+                column = next(i for i, x in enumerate(columns) if abs(x - left) <= _TOL)
+                row[column] = (page.crop(area).extract_text(**text) or "").strip()
+            runs[-1].append((top, bottom, row))
+        for run in runs:
+            if len(run) < 2:
+                continue
+            bbox = (columns[0], run[0][0], columns[-1], run[-1][1])
+            found.append((_used_columns([row for _, _, row in run]), bbox, False))
     return found
 
 

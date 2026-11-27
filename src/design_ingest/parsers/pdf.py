@@ -72,12 +72,24 @@ _DOUBLED = re.compile(r"(?:([A-Za-z])\1){4,}")  # "IItteemm": fake bold, every g
 _LONG_WORD = re.compile(r"[A-Za-z]{18,}")  # "RunningRequirements": words run together
 
 
+# a page set so tightly that the default x tolerance (3 pt) joins words: the smaller one
+# finds at least this many times more words. On ordinary pages both find the same words.
+_TIGHT_RATIO = 1.15
+_TIGHT_X = 1.5
+_TIGHT_MIN_WORDS = 10  # a few letter-spaced words on a cover are not a tight page
+
+
+def _tight_spacing(page) -> bool:
+    apart = len(page.extract_words(x_tolerance=_TIGHT_X))
+    return apart >= _TIGHT_MIN_WORDS and apart >= len(page.extract_words()) * _TIGHT_RATIO
+
+
 def _extract_text(page) -> str:
     """Page text; repairs the two common defects of vendor manuals only when they show.
 
     * doubled letters (bold made by overprinting): drop the duplicate glyphs;
-    * missing spaces (tight kerning): extract again with a smaller x tolerance, kept
-      only if it removes at least half of the over-long words.
+    * missing spaces (tight kerning): a smaller x tolerance, if it finds clearly more
+      words on the page, or else removes at least half of the over-long words.
     """
     text = page.extract_text() or ""
     src = page
@@ -88,8 +100,10 @@ def _extract_text(page) -> str:
             if t2:
                 src, text = fixed, t2
         n = len(_LONG_WORD.findall(text))
-        if n >= 3:
-            t3 = src.extract_text(x_tolerance=1.5) or ""
+        if _tight_spacing(src):
+            text = src.extract_text(x_tolerance=_TIGHT_X) or text
+        elif n >= 3:
+            t3 = src.extract_text(x_tolerance=_TIGHT_X) or ""
             if len(_LONG_WORD.findall(t3)) <= n / 2:
                 text = t3
     except Exception:  # a repair must never lose the page
@@ -442,7 +456,7 @@ def _pvsyst_summary(pages: list[str], tables: list[Table]) -> dict:
 
 
 # ---------------------------------------------------------------------------
-@register([".pdf"], name="pdf", version="11")
+@register([".pdf"], name="pdf", version="13")
 def parse(
     path: Path,
     tables: bool = True,
@@ -489,7 +503,8 @@ def parse(
                 found: list[tuple[Table, tuple, bool]] = []  # table, bbox, from a full grid
                 if tables and (drawing_tables or not is_drawing):
                     try:
-                        for rows, bbox, bold_header in pdf_tables.find(horiz):
+                        cells = {"x_tolerance": _TIGHT_X} if _tight_spacing(horiz) else {}
+                        for rows, bbox, bold_header in pdf_tables.find(horiz, cells):
                             t = _table_from_rows(rows, i, bold_header)
                             if t is not None:
                                 found.append((t, bbox, bold_header is None))

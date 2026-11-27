@@ -15,7 +15,7 @@ from .schema import SCHEMA_VERSION, Chunk, Document, ParseError, Table
 from .specs import canonical_specs, extract_specs
 from .values import find_values, load_rules
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 
 
 def extract(*args, **kwargs):
