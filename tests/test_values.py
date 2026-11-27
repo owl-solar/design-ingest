@@ -324,3 +324,27 @@ def test_an_auxiliary_voltage_is_not_the_ac_voltage_of_the_unit(tmp_path):
     for written in ("AC voltage of auxiliary supply 480 VAC", "AC voltage hazard: exposure to 480 VAC"):
         assert ("container_ac_voltage", "480") not in _values_of(tmp_path, written + "\n"), written
     assert ("container_ac_voltage", "690") in _values_of(tmp_path, "AC voltage 690 V, no auxiliary\n")
+
+
+def test_a_section_of_a_part_gives_no_container_values(tmp_path):
+    part = "2.4.2 HV box\nSupporting CAN communication\n"
+    next_page = "\fProtection class IP55\n3 Storage and handling\nCooling system: liquid\n"
+    assert _values_of(tmp_path, part + next_page) == {("cooling_type", "liquid")}
+
+
+def test_the_section_of_a_part_is_carried_over_one_page_only(tmp_path):
+    text = "2.4.1 Battery Pack\n\fNo heading here\n\fProtection class IP55\n"
+    assert _values_of(tmp_path, text) == {("ingress_protection", "IP55")}
+
+
+def test_the_captioned_table_of_a_part_gives_no_container_values(tmp_path):
+    part = "Table4 Invented Cluster Parameters\nNominal capacity 2*400 kWh\n"
+    system = "2.5 System\nNominal capacity 5000 kWh\n"
+    assert _values_of(tmp_path, part + system) == {("container_energy_capacity", "5000")}
+
+
+def test_a_heading_that_only_mentions_a_part_changes_nothing(tmp_path):
+    for heading in ("6.3 Cable connection of the battery rack",
+                    "Table 2 Container and rack parameters"):
+        found = _values_of(tmp_path, f"{heading}\nProtection class IP55\n")
+        assert found == {("ingress_protection", "IP55")}, heading
