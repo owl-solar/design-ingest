@@ -1,0 +1,255 @@
+"""Value search on invented documents with known answers.
+
+The documents and the rules have the same author: these tests show that the code works as
+meant, not how well it does on real documents.
+"""
+from types import SimpleNamespace
+
+import pytest
+
+from design_ingest import find_values, load_rules
+from design_ingest.values import label_value_rows, page_hits, search_pages
+
+CATALOGUE = load_rules()
+
+DATASHEET_A = """Invented battery container A
+Energy capacity: 5.0 MWh (BOL, DC), 4.6 MWh (EOL, DC)
+Round-trip efficiency: 88.5 % at DC
+Maximum DC voltage 1 500 V
+Nominal AC voltage: 690 V
+Auxiliary supply voltage: 0.4 kV
+Auxiliary power consumption (kW) 25
+Cooling system: liquid-cooled
+Ingress protection: IP55
+\f
+Mechanical data
+Dimensions (L x W x H): 6058 x 2438 x 2896 mm
+Shipping weight: 36 000 kg
+Minimum clearance: 150 mm
+Operating temperature: -30 °C to +50 °C
+Noise level: 75 dBA at 1 m
+Altitude: up to 2000 m
+Communication protocols: Modbus TCP, CAN
+Communication links: optical fibre
+Communication ports: RS485, Ethernet
+External 24 V DC supply is not required
+"""
+
+DATASHEET_B = """Invented inverter and transformer B
+PCS rated power: 4400 kVA at 40 °C
+MV transformer rating: 5 MVA
+Seismic rating: IEEE 693 moderate
+Auxiliary power demand:
+1,500 kW
+The unit can be delivered in 20 weeks.
+Weight of the control cabinet: 40 kg
+"""
+
+RFP = """Invented request for proposal
+The active power at POI shall be 100 MW.
+Energy capacity at POI: 400 MWh at BOL
+POI voltage: 110 kV
+Grid frequency: 50 Hz
+A 4-hour discharge duration is required.
+Short-circuit current: 31.5 kA
+Delivery terms: DAP site
+"""
+
+# (parameter, written value, unit, condition, page)
+EXPECTED = {
+    "a.txt": {
+        ("container_energy_capacity", "5.0", "MWh", "stage=BOL;point=DC", 1),
+        ("container_energy_capacity", "4.6", "MWh", "stage=EOL;point=DC", 1),
+        ("round_trip_efficiency", "88.5", "%", "point=DC", 1),
+        ("container_dc_voltage_max", "1 500", "V", "", 1),
+        ("container_ac_voltage", "690", "V", "", 1),
+        ("aux_supply_voltage", "0.4", "kV", "", 1),
+        ("aux_power_demand", "25", "kW", "", 1),
+        ("cooling_type", "liquid", None, "", 1),
+        ("ingress_protection", "IP55", None, "", 1),
+        ("container_length", "6058", "mm", "", 2),
+        ("container_width", "2438", "mm", "", 2),
+        ("container_height", "2896", "mm", "", 2),
+        ("container_weight", "36 000", "kg", "", 2),
+        ("container_clearance_min", "150", "mm", "", 2),
+        ("ambient_temp_min", "-30", "degC", "", 2),
+        ("ambient_temp_max", "+50", "degC", "", 2),
+        ("noise_level", "75", "dBA", "", 2),
+        ("site_altitude", "2000", "m", "", 2),
+        ("comm_protocol", "Modbus TCP, CAN", None, "", 2),
+        ("comm_media", "optical fibre", None, "", 2),
+        ("comm_interface", "RS485, Ethernet", None, "", 2),
+        ("external_24v_dc_input", "no", None, "", 2),
+    },
+    "b.txt": {
+        ("pcs_rated_power", "4400", "kVA", "temp_c=40", 1),
+        ("mv_transformer_rating", "5", "MVA", "", 1),
+        ("seismic_rating", "IEEE 693 moderate", None, "", 1),
+        ("aux_power_demand", "1,500", "kW", "", 1),
+    },
+    "rfp.txt": {
+        ("poi_active_power", "100", "MW", "", 1),
+        ("poi_energy_capacity", "400", "MWh", "stage=BOL", 1),
+        ("poi_voltage", "110", "kV", "", 1),
+        ("grid_frequency", "50", None, "", 1),
+        ("discharge_duration", "4", "h", "", 1),
+        ("short_circuit_current_poi", "31.5", "kA", "", 1),
+        ("delivery_incoterms", "DAP", None, "", 1),
+    },
+}
+DOCUMENTS = [("a.txt", "datasheet"), ("b.txt", "datasheet"), ("rfp.txt", "rfp")]
+
+
+def read_line(line):
+    return [(hit.param_key, hit.raw) for hit in page_hits(CATALOGUE, line)]
+
+
+@pytest.mark.parametrize("line, sides", [
+    ("Dimensions (W × H × D) 6058 × 2896 × 2438 mm", ("6058", "2438", "2896")),
+    ("Dimensions (W*D*H) 6,058*2,438*2,896 mm", ("6,058", "2,438", "2,896")),
+    ("Dimensions (D x W x H): 1200 x 2000 x 2200 mm", ("2000", "1200", "2200")),
+    ("Dimensions (H x W x L): 2896 x 2438 x 6058 mm", ("6058", "2438", "2896")),
+])
+def test_dimensions_follow_the_written_order(line, sides):
+    keys = ("container_length", "container_width", "container_height")
+    assert read_line(line) == list(zip(keys, sides))
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("Ingress Rating IP55", [("ingress_protection", "IP55")]),
+    ("Protection level IP55 C4", [("ingress_protection", "IP55")]),
+    ("Ingress protection IP66 (PCS) / IP54 (Cabinet)",
+     [("ingress_protection", "IP66"), ("ingress_protection", "IP54")]),
+    ("Weight 45 t", [("container_weight", "45")]),
+    ("Container weight ≤ 34.5 t ≤ 29.5 t",
+     [("container_weight", "34.5"), ("container_weight", "29.5")]),
+    ("Max. altitude 2000 m (optional: 4000 m)", [("site_altitude", "2000")]),
+    ("2/4-hour energy storage solution",
+     [("discharge_duration", "2"), ("discharge_duration", "4")]),
+    ("Operational duration 2-6 hours",
+     [("discharge_duration", "2"), ("discharge_duration", "6")]),
+    ("Weight ~33 T", [("container_weight", "33")]),
+    ("Operating ambient temperature -25 °C - 45 °C",
+     [("ambient_temp_min", "-25"), ("ambient_temp_max", "45")]),
+    ("Grid frequency 60Hz(55~65Hz)", [("grid_frequency", "60")]),
+    ("Rated AC power 3000 kVA 2000 kVA",
+     [("pcs_rated_power", "3000"), ("pcs_rated_power", "2000")]),
+    ("Communication interfaces CAN, IEC61850", [("comm_protocol", "CAN, IEC61850")]),
+])
+def test_wording_seen_in_datasheets(line, expected):
+    assert read_line(line) == expected
+
+
+@pytest.mark.parametrize("line", [
+    "Dimensions: 6058 x 2438 x 2896 mm",  # the order is not written
+    "Cooling Liquid cooling+Forced air cooling",
+    "Weight of the control cabinet: 40 kg",
+    "Grid frequency: 50/60 Hz",       # both: nothing to guess
+    "The cooling can be liquid or air",
+    "Container weight: to be defined",
+    "Noise level: see chapter 5",
+    "The system can operate with CANopen",
+    "Module nominal capacity 50 kWh",  # a part, not the container
+    "PCS cabinet dimensions (L x W x H): 900 x 800 x 700 mm",
+])
+def test_unclear_lines_give_nothing(line):
+    assert page_hits(CATALOGUE, line) == []
+
+
+@pytest.mark.parametrize("page, expected", [
+    ("IP54-except chiller\nDegree of protection\nIP66-battery",
+     [("ingress_protection", "IP54"), ("ingress_protection", "IP66")]),
+    ("Container dimensions\n6000x2800x2400\n(W x H x D)(mm)",
+     [("container_length", "6000"), ("container_width", "2400"), ("container_height", "2800")]),
+    ("Transformer dimensions\n6000x2800x2400\n(W x H x D)(mm)", []),
+    ("Anti-corrosion C4\nDegree of protection\nsee drawing", []),
+])
+def test_value_on_the_lines_next_to_the_label(page, expected):
+    hits = page_hits(CATALOGUE, page)
+    assert [(hit.param_key, hit.raw) for hit in hits] == expected
+    flat = page.replace("\n", " ")
+    assert all(hit.quote in flat for hit in hits)
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("System Capacity (kWh) 5016", [("container_energy_capacity", "5016")]),
+    ("Protection Class IP55", [("ingress_protection", "IP55")]),
+    ("Communication Type RS485/CAN/Ethernet", [("comm_interface", "RS485, Ethernet, CAN")]),
+    ("Altitude (m) ≤4000", [("site_altitude", "4000")]),
+    ("Aux. Power Consumption (kW, peak, incl. HVAC) 40", [("aux_power_demand", "40")]),
+    ("Dimension (W*D*H mm,w/o inverter) 6058*2438*2896",
+     [("container_length", "6058"), ("container_width", "2438"), ("container_height", "2896")]),
+    ("DC Voltage Range (Vdc) 1164~1497", [("container_dc_voltage_max", "1497")]),
+    ("DC voltage range 1164 V ~ 1497 V", [("container_dc_voltage_max", "1497")]),
+    ("DC Voltage Range 1040-1500 Vdc", [("container_dc_voltage_max", "1500")]),
+])
+def test_table_labels(line, expected):
+    assert read_line(line) == expected
+
+
+@pytest.mark.parametrize("line", [
+    "Aux. Power Consumption (kW) 40/55",  # which of the two is not known
+    "System Capacity (kWh) 3344~5016",
+    "Cell DC voltage range (V) 2.5~3.65",  # a part, not the container
+    "DC Voltage Range 1164~1497",  # no unit anywhere
+    "Dimension (excl. 1 m clearance) W*D*H 6058*2438*2896",
+])
+def test_unclear_table_lines_give_nothing(line):
+    assert page_hits(CATALOGUE, line) == []
+
+
+@pytest.mark.parametrize("line", [
+    "AC voltage range 607 V ~ 759 V",
+    "Nominal AC voltage 607 V - 759 V",
+    "Auxiliary supply voltage 380 V to 480 V",
+])
+def test_a_range_is_not_a_nominal_voltage(line):
+    assert page_hits(CATALOGUE, line) == []
+
+
+def _as_tuple(v):
+    condition = ";".join(f"{name}={value}" for name, value in v["condition"].items())
+    return v["key"], v["raw"], v["unit"], condition, v["page"]
+
+
+@pytest.mark.parametrize("name", EXPECTED)
+def test_finds_the_written_values_and_nothing_else(tmp_path, name):
+    text = {"a.txt": DATASHEET_A, "b.txt": DATASHEET_B, "rfp.txt": RFP}[name]
+    (tmp_path / name).write_text(text, encoding="utf-8")
+    found = {_as_tuple(v) for v in find_values(tmp_path / name)}
+    assert found - EXPECTED[name] == set(), "invented or wrong"
+    assert EXPECTED[name] - found == set(), "missed"
+
+
+def test_every_default_rule_has_keywords_and_an_answer():
+    assert all(rule.keywords for rule in CATALOGUE.values())
+    assert {row[0] for rows in EXPECTED.values() for row in rows} == set(CATALOGUE)
+
+
+def test_own_rules():
+    rules = load_rules([{"key": "mass", "type": "number", "unit": "kg", "keywords": ["Mass"]}])
+    assert [(hit.param_key, hit.raw) for hit in page_hits(rules, "Mass 12 kg")] == [("mass", "12")]
+
+
+def test_table_rows_keep_only_a_label_with_one_value():
+    table = SimpleNamespace(page=2, columns=["Product name", "X-1"], rows=[
+        ["System > Weight", "42 000 kg"],
+        ["General", None],                       # a heading
+        ["Weight", "40 t", "45 t"],              # two models: which one is not known
+        ["Dimension\n(W*H*D)", "", "10 mm"],
+    ])
+    assert label_value_rows([table]) == {2: [
+        ("", "Product name X-1"), ("System", "Weight 42 000 kg"),
+        ("", "Dimension (W*H*D) 10 mm"),
+    ]}
+
+
+def test_tables_add_to_the_text_without_repeating_it():
+    page = "Nominal AC voltage 690 V\nWeight\n(see table)"
+    rows = [("", "Nominal AC voltage 690 V"), ("System", "Weight 42 000 kg"),
+            ("Battery cell", "Weight 5 kg")]  # a part, not the container
+    values = search_pages(CATALOGUE, lambda number: page if number == 1 else None, {1: rows})
+    assert [(v["key"], v["raw"], v["quote"], v["source"]) for v in values] == [
+        ("container_ac_voltage", "690", "Nominal AC voltage 690 V", "text"),
+        ("container_weight", "42 000", "Weight 42 000 kg", "table"),
+    ]

@@ -85,6 +85,11 @@ def main(argv: list[str] | None = None) -> int:
     sr.add_argument("--mode", choices=["bm25", "hybrid"], default="bm25",
                     help="hybrid = BM25 + embeddings (extra [embeddings] and download-model needed)")
 
+    val = sub.add_parser("values", help="parameter values with page and quote (offline, rules)")
+    val.add_argument("files", nargs="+")
+    val.add_argument("--rules", help="own rules, a JSON list (default: BESS tender parameters)")
+    val.add_argument("--json", metavar="OUT", help="write the values to OUT")
+
     sub.add_parser("download-model", help="download the embedding model for --mode hybrid (about 65 MB, network)")
 
     q = sub.add_parser("ask", help="answer a question from the best passages, with checked citations (uses the API)")
@@ -145,6 +150,21 @@ def main(argv: list[str] | None = None) -> int:
                 print("    " + h["text"][:300].replace(chr(10), " | "))
             if not hits:
                 print("no matching passage")
+        elif a.cmd == "values":
+            from .values import find_values, load_rules
+
+            rules = load_rules(a.rules)
+            found = {str(f): find_values(f, rules) for f in a.files}
+            if a.json:
+                Path(a.json).write_text(json.dumps(found, ensure_ascii=False, indent=1),
+                                        encoding="utf-8")
+                print(f"wrote {a.json}")
+            for name, values in found.items():
+                print(f"{name}: {len(values)} values")
+                for v in [] if a.json else values:
+                    condition = " ".join(f"{k}={x}" for k, x in v["condition"].items())
+                    print(f"  p.{v['page']}  {v['key']} = {v['raw']} {v['unit'] or ''} {condition}"
+                          f'   [{v["source"]}] "{v["quote"]}"')
         elif a.cmd == "download-model":
             from . import embeddings
 

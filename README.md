@@ -195,6 +195,19 @@ failure: a regression test for the real documents that cannot live in the reposi
 `--snapshot out.json` writes the current values as a starting point. Format: see the
 top of `design_ingest/eval.py`.
 
+## Parameter values with page and quote
+
+For datasheets, manuals and requests: no LLM, offline.
+
+    design-ingest values datasheet.pdf
+    design-ingest values datasheet.pdf --rules my_rules.json --json out.json
+
+    from design_ingest import find_values
+    find_values("datasheet.pdf")   # [{"key", "raw", "unit", "condition", "page", "quote", "source"}]
+
+The default rules are BESS tender parameters (`value_rules.py`). `raw` is the value as written:
+check it against the quote. A value that was not found may still be in the document.
+
 ## Limits
 
 - Scanned PDFs (no text layer) are flagged, not OCR'd; use `extract(..., vision=True)`.
