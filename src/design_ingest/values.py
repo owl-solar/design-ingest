@@ -148,6 +148,8 @@ _PART_NOTE = re.compile(
     r"[(（]\s*(?:battery\s+)?(?:cell|module|pack|rack|compartment)s?(?:\s+interior)?\s*[)）]",
     re.IGNORECASE)
 _AMBIENT = {"ambient_temp_min", "ambient_temp_max"}
+# "auxiliary 480 VAC", "AC voltage hazard: exposure to 480 VAC": not the AC voltage of the unit
+_NOT_MAIN_AC = re.compile(r"\b(auxiliary|aux|hazard)\b", re.IGNORECASE)
 # A captioned table of a manual that gives a weight below this belongs to a part, and so do
 # its other values of the whole container
 _LIGHTEST_CONTAINER_KG = 500
@@ -455,6 +457,9 @@ def _plain_hits(rules: Rules, line: str) -> list[Hit]:
                 found_here = _number_hits(rule, text, line)
                 if not found_here and len(places) == 1:
                     found_here = _number_hits(rule, line, line)
+                if key == "container_ac_voltage":
+                    found_here = [hit for hit in found_here
+                                  if not _NOT_MAIN_AC.search(line[:line.find(hit.raw, end)])]
                 hits += found_here
             else:
                 hits += _word_hits(rule, text, line)

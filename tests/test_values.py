@@ -318,3 +318,9 @@ def test_a_value_marked_as_of_a_part_is_left_out(tmp_path):
 def test_two_ratings_on_a_line_are_left_to_the_engineer(tmp_path):
     found = _values_of(tmp_path, "Ingress protection IP55 / IP67 (pack)\n")
     assert found == {("ingress_protection", "IP55"), ("ingress_protection", "IP67")}
+
+
+def test_an_auxiliary_voltage_is_not_the_ac_voltage_of_the_unit(tmp_path):
+    for written in ("AC voltage of auxiliary supply 480 VAC", "AC voltage hazard: exposure to 480 VAC"):
+        assert ("container_ac_voltage", "480") not in _values_of(tmp_path, written + "\n"), written
+    assert ("container_ac_voltage", "690") in _values_of(tmp_path, "AC voltage 690 V, no auxiliary\n")
