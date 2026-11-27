@@ -129,6 +129,32 @@ _NO = re.compile(r"\b(not required|not needed|no external|none|no)\b", re.IGNORE
 _PART = re.compile(r"\b(cell|module|pack|rack|cabinet|pcs|transformer)\b", re.IGNORECASE)
 _WHOLE_UNIT_ONLY = {"container_energy_capacity", "container_dc_voltage_max", "container_length",
                     "container_width", "container_height", "container_weight"}
+_DIMENSIONS = {"container_length", "container_width", "container_height"}
+# a length written after one of these is the length of that item: "wire rope, length >8m"
+_ITEM = re.compile(r"\b(sling|rope|cable|wire|cord|hose|pipe)\b", re.IGNORECASE)
+# "noise is greater than 70 dBA, wear earplugs": a threshold of a warning, not a rating
+_THRESHOLD = re.compile(r"\b(greater than|more than|higher than|exceed\w*|above)\b", re.IGNORECASE)
+# "air duct", "air inlet": a thing that carries air, not a way of cooling
+_AIR_PART = r"(?!\s+(?:duct|inlet|outlet|hole|vent|filter)s?\b)"
+# "43000 kg ± 50 kg", "461±5kg": a tolerance after a number is not a value of its own.
+# "±750 V" has no number before it and stays.
+_TOLERANCE = re.compile(
+    r"(?<=\d)(?P<own>\s?(?:kWh|MWh|dBA|kg|kW|kV|mm|cm|°C|℃|V|m|t|%))?\s*(?:±|\+/-)\s*\d+(?:[.,]\d+)?"
+    r"(?(own)(?:\s?(?:kWh|MWh|dBA|kg|kW|kV|mm|cm|°C|℃|V|m|t|%)(?![^\W_]))?)")
+# "3P5W", "3Ph 4W": phases and wires of a supply, not watts
+_WIRING = re.compile(r"\b[13]\s?(?:Ph|P|Φ)\s?[2-5]\s?W\b")
+# "(Pack)", "(Battery compartment Interior)": the value is of that part
+_PART_NOTE = re.compile(
+    r"[(（]\s*(?:battery\s+)?(?:cell|module|pack|rack|compartment)s?(?:\s+interior)?\s*[)）]",
+    re.IGNORECASE)
+_AMBIENT = {"ambient_temp_min", "ambient_temp_max"}
+# "auxiliary 480 VAC", "AC voltage hazard: exposure to 480 VAC": not the AC voltage of the unit
+_NOT_MAIN_AC = re.compile(r"\b(auxiliary|aux|hazard)\b", re.IGNORECASE)
+# A captioned table of a manual that gives a weight below this belongs to a part, and so do
+# its other values of the whole container
+_LIGHTEST_CONTAINER_KG = 500
+_TABLE_CAPTION = re.compile(r"^table\s+\d+(?:[-.]\d+)*\b", re.IGNORECASE)
+_HEADING = re.compile(r"^\d+(?:\.\d+)+\s+[^\W\d]")
 # one nominal voltage is asked for: the ends of "607 V ~ 759 V" are limits, not that voltage
 _NOT_FROM_A_RANGE = {"container_ac_voltage", "aux_supply_voltage"}
 # what stands between the two ends of a range: "1164~1497", "-20 to 50"
@@ -347,6 +373,8 @@ def _choices_in(rule: Rule, text: str) -> list[tuple[str, str]]:
             flags = 0 if choice.isupper() else re.IGNORECASE
             spaced = r"\s?".join(map(re.escape, choice.split()))
             pattern = rf"(?<![^\W_]){spaced}(?![^\W_])"
+            if choice == "air":
+                pattern += _AIR_PART
         match = re.search(pattern, text, flags)
         if match:
             found.append((choice, match.group()))
@@ -375,7 +403,24 @@ def _word_hits(rule: Rule, text: str, line: str) -> list[Hit]:
     return [Hit(rule.key, raw, None, (), line)] if raw else []
 
 
+def _of_a_part(key: str, line: str) -> bool:
+    if not _PART_NOTE.search(line):
+        return False
+    if key == "ingress_protection":  # "IP55 / IP67 (pack)": left to the engineer
+        return len(re.findall(r"\bIP\s?\d{2}", line)) < 2
+    return key in _WHOLE_UNIT_ONLY | _AMBIENT | {"noise_level"}
+
+
 def _line_hits(rules: Rules, line: str) -> list[Hit]:
+    """Findings of one line; the quote is the line as written."""
+    plain = _WIRING.sub("", _TOLERANCE.sub(lambda m: m["own"] or "", line))
+    # "25±5 °C" is a range around a point, neither end of the ambient range
+    skip = _AMBIENT if _TOLERANCE.search(line) else set()
+    return [replace(hit, quote=line) for hit in _plain_hits(rules, plain)
+            if hit.param_key not in skip and not _of_a_part(hit.param_key, plain)]
+
+
+def _plain_hits(rules: Rules, line: str) -> list[Hit]:
     places = _keyword_places(rules, line)
     hits: list[Hit] = []
     for index, (start, end, keys) in enumerate(places):
@@ -385,6 +430,10 @@ def _line_hits(rules: Rules, line: str) -> list[Hit]:
         for position, key in enumerate(keys):
             rule = rules[key]
             if key in _WHOLE_UNIT_ONLY and _PART.search(line[:start]):
+                continue
+            if key in _DIMENSIONS and _ITEM.search(line[:start]):
+                continue
+            if key == "noise_level" and _THRESHOLD.search(line):
                 continue
             if size:
                 hits.append(Hit(key, size[position], size[3], (), line))
@@ -408,6 +457,9 @@ def _line_hits(rules: Rules, line: str) -> list[Hit]:
                 found_here = _number_hits(rule, text, line)
                 if not found_here and len(places) == 1:
                     found_here = _number_hits(rule, line, line)
+                if key == "container_ac_voltage":
+                    found_here = [hit for hit in found_here
+                                  if not _NOT_MAIN_AC.search(line[:line.find(hit.raw, end)])]
                 hits += found_here
             else:
                 hits += _word_hits(rule, text, line)
@@ -441,17 +493,48 @@ def _neighbour_hits(rules: Rules, lines: list[str], number: int) -> list[Hit]:
     return found
 
 
-def page_hits(rules: Rules, page: str) -> list[Hit]:
+def _table_blocks(lines: list[str]) -> list[range]:
+    """Lines under each table caption, up to the next caption or numbered heading."""
+    blocks = []
+    for start, line in enumerate(lines):
+        if _TABLE_CAPTION.match(line):
+            end = next((i for i in range(start + 1, len(lines))
+                        if _TABLE_CAPTION.match(lines[i]) or _HEADING.match(lines[i])), len(lines))
+            blocks.append(range(start, end))
+    return blocks
+
+
+def _too_light(hit: Hit) -> bool:
+    # only a plain whole number: "1.250 kg" may be a thousand and a quarter
+    if hit.param_key != "container_weight" or not hit.raw.isdigit():
+        return False
+    return int(hit.raw) * (1000 if hit.unit == "t" else 1) < _LIGHTEST_CONTAINER_KG
+
+
+def _split_page_hits(rules: Rules, page: str) -> tuple[list[Hit], list[Hit]]:
+    """(findings, findings left out because they stand in the table of a part)."""
     lines = [line.strip() for line in page.splitlines() if line.strip()]
     lines = [line for line in lines if not _CONTENTS_LINE.search(line)]
-    hits: list[Hit] = []
+    hits: list[tuple[int, Hit]] = []
     for number, line in enumerate(lines):
         found = _line_hits(rules, line)
         places = _keyword_places(rules, line)
         if not found and len(places) == 1 and not line[places[0][1]:].strip(" :"):
             found = _neighbour_hits(rules, lines, number)
-        hits += found
-    return list(dict.fromkeys(hits))
+        hits += [(number, hit) for hit in found]
+    parts = [block for block in _table_blocks(lines)
+             if any(number in block and _too_light(hit) for number, hit in hits)]
+    kept: list[Hit] = []
+    dropped: list[Hit] = []
+    for number, hit in hits:
+        of_part = (hit.param_key in _WHOLE_UNIT_ONLY | {"ingress_protection"}
+                   and any(number in block for block in parts))
+        (dropped if of_part else kept).append(hit)
+    return list(dict.fromkeys(kept)), dropped
+
+
+def page_hits(rules: Rules, page: str) -> list[Hit]:
+    return _split_page_hits(rules, page)[0]
 
 
 def table_hits(rules: Rules, rows: list[tuple[str, str]],
@@ -522,8 +605,9 @@ def search_pages(rules: Rules, read: Callable[[int], str | None],
     """Values of one document. ``read`` gives the text of a page from 1, None after the last."""
     values, page = [], 1
     while (text := read(page)) is not None:
-        in_text = page_hits(rules, text)
-        in_tables = table_hits(rules, (tables or {}).get(page, []), in_text)
+        in_text, of_parts = _split_page_hits(rules, text)
+        # what was left out of the text must not come back from the table rows
+        in_tables = table_hits(rules, (tables or {}).get(page, []), in_text + of_parts)
         for source, hits in (("text", in_text), ("table", in_tables)):
             for hit in hits:
                 values.append({"key": hit.param_key, "raw": hit.raw, "unit": hit.unit,
