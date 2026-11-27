@@ -153,8 +153,24 @@ _NOT_MAIN_AC = re.compile(r"\b(auxiliary|aux|hazard)\b", re.IGNORECASE)
 # A captioned table of a manual that gives a weight below this belongs to a part, and so do
 # its other values of the whole container
 _LIGHTEST_CONTAINER_KG = 500
-_TABLE_CAPTION = re.compile(r"^table\s+\d+(?:[-.]\d+)*\b", re.IGNORECASE)
+_TABLE_CAPTION = re.compile(r"^table\s*\d+(?:[-.]\d+)*\b", re.IGNORECASE)
 _HEADING = re.compile(r"^\d+(?:\.\d+)+\s+[^\W\d]")
+# A manual describes its parts in sections of their own: what stands there is not a value of
+# the container. Only a heading or caption that names the part itself counts, so that
+# "6.3 Cable connection of the battery rack" stays a section about the system.
+_PART_NAME = r"(?:cell|module|pack|cluster|rack|(?:hv|high[- ]voltage)\s+box)"
+_PART_HEADING = re.compile(
+    rf"^\d+(?:\.\d+)+\s+(?:battery\s+|energy\s+storage\s+)?{_PART_NAME}"
+    r"(?:\s+(?:technical\s+)?(?:parameters|specifications?))?$", re.IGNORECASE)
+_PART_CAPTION = re.compile(
+    rf"\b{_PART_NAME}\s+(?:technical\s+)?(?:parameters|specifications?)$", re.IGNORECASE)
+_SYSTEM_WORD = re.compile(r"\b(and|container|system)\b", re.IGNORECASE)
+# "3 Storage and handling": a chapter heading ends the section of a part too
+_CHAPTER = re.compile(r"^\d{1,2}\s+[A-Z][a-z]+(?:\s+[A-Za-z-]+){0,6}$")
+_OF_THE_CONTAINER = _WHOLE_UNIT_ONLY | {
+    "ambient_temp_min", "ambient_temp_max", "noise_level", "ingress_protection", "cooling_type",
+    "comm_protocol", "comm_interface", "comm_media", "container_ac_voltage",
+    "aux_supply_voltage", "aux_power_demand", "round_trip_efficiency"}
 # one nominal voltage is asked for: the ends of "607 V ~ 759 V" are limits, not that voltage
 _NOT_FROM_A_RANGE = {"container_ac_voltage", "aux_supply_voltage"}
 # what stands between the two ends of a range: "1164~1497", "-20 to 50"
@@ -511,8 +527,31 @@ def _too_light(hit: Hit) -> bool:
     return int(hit.raw) * (1000 if hit.unit == "t" else 1) < _LIGHTEST_CONTAINER_KG
 
 
-def _split_page_hits(rules: Rules, page: str) -> tuple[list[Hit], list[Hit]]:
-    """(findings, findings left out because they stand in the table of a part)."""
+def _part_lines(lines: list[str], carried: bool) -> tuple[set[int], bool]:
+    """(numbers of the lines under a heading or caption of a part, section still open).
+
+    ``carried``: such a section was open at the end of the page before. It is carried over
+    one page only, so that a missed end cannot silently empty the rest of a document.
+    """
+    found: set[int] = set()
+    inside, opened_here = carried, False
+    for number, line in enumerate(lines):
+        if _PART_HEADING.match(line):
+            inside = opened_here = True
+        elif _HEADING.match(line) or _CHAPTER.match(line):
+            inside = opened_here = False
+        if inside:
+            found.add(number)
+    for block in _table_blocks(lines):
+        caption = lines[block.start]
+        if _PART_CAPTION.search(caption) and not _SYSTEM_WORD.search(caption):
+            found.update(block)
+    return found, inside and opened_here
+
+
+def _split_page_hits(rules: Rules, page: str,
+                     carried: bool = False) -> tuple[list[Hit], list[Hit], bool]:
+    """(findings, findings left out as those of a part, section of a part still open)."""
     lines = [line.strip() for line in page.splitlines() if line.strip()]
     lines = [line for line in lines if not _CONTENTS_LINE.search(line)]
     hits: list[tuple[int, Hit]] = []
@@ -524,16 +563,19 @@ def _split_page_hits(rules: Rules, page: str) -> tuple[list[Hit], list[Hit]]:
         hits += [(number, hit) for hit in found]
     parts = [block for block in _table_blocks(lines)
              if any(number in block and _too_light(hit) for number, hit in hits)]
+    in_section, still_open = _part_lines(lines, carried)
     kept: list[Hit] = []
     dropped: list[Hit] = []
     for number, hit in hits:
         of_part = (hit.param_key in _WHOLE_UNIT_ONLY | {"ingress_protection"}
                    and any(number in block for block in parts))
+        of_part = of_part or (hit.param_key in _OF_THE_CONTAINER and number in in_section)
         (dropped if of_part else kept).append(hit)
-    return list(dict.fromkeys(kept)), dropped
+    return list(dict.fromkeys(kept)), dropped, still_open
 
 
 def page_hits(rules: Rules, page: str) -> list[Hit]:
+    """Findings of one page read on its own."""
     return _split_page_hits(rules, page)[0]
 
 
@@ -603,9 +645,9 @@ def page_text(path: str | Path, page: int) -> str | None:
 def search_pages(rules: Rules, read: Callable[[int], str | None],
                  tables: TableRows | None = None) -> list[dict[str, Any]]:
     """Values of one document. ``read`` gives the text of a page from 1, None after the last."""
-    values, page = [], 1
+    values, page, in_part = [], 1, False
     while (text := read(page)) is not None:
-        in_text, of_parts = _split_page_hits(rules, text)
+        in_text, of_parts, in_part = _split_page_hits(rules, text, in_part)
         # what was left out of the text must not come back from the table rows
         in_tables = table_hits(rules, (tables or {}).get(page, []), in_text + of_parts)
         for source, hits in (("text", in_text), ("table", in_tables)):
