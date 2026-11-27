@@ -13,8 +13,9 @@ from .quantities import Quantity, parse_quantities
 from .registers import extract_registers
 from .schema import SCHEMA_VERSION, Chunk, Document, ParseError, Table
 from .specs import canonical_specs, extract_specs
+from .values import find_values, load_rules
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 
 def extract(*args, **kwargs):
@@ -28,5 +29,5 @@ __all__ = [
     "ingest", "ingest_dir", "extract", "register", "supported_extensions",
     "Document", "Chunk", "Table", "ParseError", "__version__", "SCHEMA_VERSION",
     "classify", "parse_filename", "Quantity", "parse_quantities", "extract_registers",
-    "extract_specs", "canonical_specs",
+    "extract_specs", "canonical_specs", "find_values", "load_rules",
 ]
