@@ -231,3 +231,8 @@ pytest
 Tests build small sample files of every format on the fly — no real project
 data in the repo. Adding a format = one file in `src/design_ingest/parsers/`
 with a function decorated by `@register([".ext"], name=..., version=...)`.
+
+## Licence
+
+[PolyForm Strict 1.0.0](LICENSE): you may use the package for noncommercial purposes. Distributing it, changing it
+and commercial use need the author's written permission. Versions published earlier under MIT stay under MIT.
